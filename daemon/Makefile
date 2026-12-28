@@ -12,7 +12,7 @@ test-fand: test.c main.c controller.h
 
 test: test-fand evo-x3-fand
 	./test-fand
-	printf '50 1100 1200\n91 2750 2800\n' | ./evo-x3-fand --replay | grep -q '91,2750,2800,45,45'
+	printf '50 1100 1200\n91 2750 2800\n' | ./evo-x3-fand --replay | grep -Eq '^1,91,2750,2800,[0-9]+,[0-9]+,4300$$'
 	! echo '91 invalid' | ./evo-x3-fand --replay
 
 clean:

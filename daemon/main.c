@@ -56,11 +56,12 @@ static int floor_pwm(const struct controller *c, int index, int request)
     return request > c->original[index] ? request : c->original[index];
 }
 
-static bool update(struct controller *c, int fd, int pwm)
+static bool update(struct controller *c, int fd, int first, int second)
 {
-    if (pwm < 15 || pwm > 45 || !unchanged(c, fd)) return false;
+    if (first < MIN_PWM || first > MAX_PWM || second < MIN_PWM || second > MAX_PWM ||
+        !unchanged(c, fd)) return false;
     for (int i = 4; i <= 9; i += 5) {
-        unsigned char value = floor_pwm(c, i, pwm);
+        unsigned char value = floor_pwm(c, i, i == 4 ? first : second);
         if (value == c->expected[i]) continue;
         if (pwrite(fd, &value, 1, BASE+i) != 1) return false;
         c->expected[i] = value;
@@ -83,9 +84,9 @@ static bool restore(struct controller *c, int fd)
     return unchanged(c, fd);
 }
 
-static void report(unsigned long sample, int temp, int a, int b, int first, int second)
+static void report(unsigned long sample, int temp, int a, int b, int first, int second, int target)
 {
-    printf("%lu,%d,%d,%d,%d,%d\n", sample, temp, a, b, first, second);
+    printf("%lu,%d,%d,%d,%d,%d,%d\n", sample, temp, a, b, first, second, target);
     fflush(stdout);
 }
 
@@ -106,8 +107,8 @@ static int replay(void)
             fprintf(stderr, "expected one EC temperature and two RPMs per line\n");
             return 1;
         }
-        int pwm = step(&p, t);
-        report(n++, t, a, b, pwm, pwm);
+        step(&p, t, a, b);
+        report(n++, t, a, b, p.fan[0].pwm, p.fan[1].pwm, p.target);
     }
     return ferror(stdin) || !n;
 }
@@ -136,13 +137,15 @@ static int run(int fd, bool control)
             status = 1;
             break;
         }
-        int pwm = step(&p, t);
-        if (control ? !update(&c, fd, pwm) : !unchanged(&c, fd)) {
+        step(&p, t, first, second);
+        int duty1 = floor_pwm(&c, 4, p.fan[0].pwm);
+        int duty2 = floor_pwm(&c, 9, p.fan[1].pwm);
+        if (control ? !update(&c, fd, duty1, duty2) : !unchanged(&c, fd)) {
             fprintf(stderr, "EC access failed or settings changed externally\n");
             status = 1;
             break;
         }
-        if (!control) report(n++, t, first, second, floor_pwm(&c,4,pwm), floor_pwm(&c,9,pwm));
+        if (!control) report(n++, t, first, second, duty1, duty2, p.target);
         struct timespec delay = {1,0};
         nanosleep(&delay, NULL);
     }

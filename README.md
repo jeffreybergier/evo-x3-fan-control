@@ -26,7 +26,7 @@ Remove `--dry-run` to write. `--fan` accepts `1`, `2`, `all`. Both `apply` and `
 
 ## Safety and scope
 
-EC writes can interfere with cooling. Supervise changes, especially under load. Fan 2 configuration is inferred, not independently tested: add `--experimental-fan2` to commit changes affecting it. No raw register writes, BIOS mode changes or flash updates. See [register map and bounds](docs/ec-register-map.md).
+EC writes can interfere with cooling. Supervise changes, especially under load. Fan 2 starting PWM was tested independently, but not every field is verified: add `--experimental-fan2` to commit changes affecting it. No raw register writes, BIOS mode changes or flash updates. See [register map and bounds](docs/ec-register-map.md).
 
 The tool validates both curves, serializes edits, verifies readback and attempts rollback on failure or interruption. Timed edits restore the original settings at expiry. This is not hardware atomicity: a crash, SIGKILL, failed EC write or power loss can prevent recovery. If restoration fails, stop heavy workloads and check cooling in BIOS. Never run another EC writer alongside this tool. Readback alone does not prove a physical response.
 
@@ -34,7 +34,7 @@ The CLI loads `ec_sys` on demand and unloads it if it was not already present. A
 
 ## Optional C daemon: `evo-x3-fand`
 
-To reduce rapid fan changes during bursty workloads, try the [experimental smoother](docs/daemon.md). It raises the starting PWM as the system heats up, holds extra airflow between bursts and releases it slowly. It does **not** cap emergency fan speed. Build with `make -C daemon`. Start with `--replay` or read-only `--observe`; only `--control` writes. The Python utility remains standalone.
+To reduce rapid fan changes during bursty workloads, try the [experimental smoother](docs/daemon.md). It uses both tachometers to track a shared RPM target, holds extra airflow between bursts and releases it slowly. Fewer sudden changes can mean more sustained fan noise. It does **not** cap emergency fan speed. Build with `make -C daemon`. Start with `--replay` or read-only `--observe`; only `--control` writes. The Python utility remains standalone.
 
 ## Development
 
