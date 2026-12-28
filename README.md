@@ -3,7 +3,7 @@
 > [!CAUTION]
 > ## Entirely vibe coded with Astra 6.3
 >
-> **No human has reviewed the code or this README.** This tool runs as root and can change how your computer cools itself. Review the code before running it.
+> **No human has reviewed the code or this README.** This tool runs as root and can change how your computer cools itself. Use at your own risk.
 
 Experimental Linux fan curve control for the GMKtec EVO-X3. One Python 3.9+ executable, standard library only. No pip, daemon, custom driver or build. Requires root, `modprobe`, kernel `ec_sys` and mounted debugfs. Only `EVO-X3_V1.01` is supported. Select **Manual PWM Mode** in BIOS before editing. The firmware still controls speed; this is not a fixed-RPM controller.
 
