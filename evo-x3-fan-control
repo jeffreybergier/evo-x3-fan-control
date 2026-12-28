@@ -1,0 +1,255 @@
+#!/usr/bin/python3 -I
+"""Inspect and adjust GMKtec EVO-X3 firmware fan curves."""
+import argparse
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+
+DMI = Path('/sys/class/dmi/id')
+BIOS = 'EVO-X3_V1.01'
+MODULE = Path('/sys/module/ec_sys')
+IO = '/sys/kernel/debug/ec/ec0/io'
+BASE = 0x50
+MANUAL = 3
+# In EC byte order. Policy limits, not claimed firmware limits.
+BOUNDS = {'off_temp': (35, 45), 'start_temp': (40, 50), 'full_temp': (70, 90),
+          'start_pwm': (15, 45), 'slope': (1, 5)}
+
+
+def identify():
+    for key, expected in [('sys_vendor', 'GMKtec'), ('product_name', 'EVO-X3'),
+                          ('bios_version', BIOS)]:
+        value = (DMI / key).read_text().strip()
+        if value != expected:
+            raise ValueError(f'unsupported {key}: {value!r}; expected {expected!r}')
+    if os.geteuid():
+        raise PermissionError('run with sudo for EC access')
+
+
+@contextmanager
+def device(writable):
+    # Serialize module lifetime as well as writes; never remove a preloaded driver.
+    with open('/run/evo-x3-fan-control.lock', 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise OSError('another instance is using the EC') from None
+        owned = not MODULE.exists()
+        modprobe = shutil.which('modprobe', path='/usr/sbin:/usr/bin:/sbin:/bin')
+        if owned and not modprobe:
+            raise OSError('modprobe not found')
+        if owned:
+            subprocess.run([modprobe, 'ec_sys', f'write_support={int(writable)}'], check=True)
+        try:
+            support = MODULE / 'parameters/write_support'
+            if writable and support.read_text().strip() != 'Y':
+                raise OSError('ec_sys already loaded read-only; refusing to reload it')
+            fd = os.open(IO, os.O_RDWR if writable else os.O_RDONLY)
+            try:
+                yield fd
+            finally:
+                os.close(fd)
+        finally:
+            if owned:
+                try:
+                    if writable:
+                        support.write_text('0')
+                finally:
+                    subprocess.run([modprobe, '-r', 'ec_sys'], check=True)
+
+
+def read(fd, offset, size):
+    data = os.pread(fd, size, offset)
+    if len(data) != size:
+        raise OSError(f'short EC read at {offset:#x}')
+    return data
+
+
+def settings(fd):
+    return read(fd, BASE, 11)
+
+
+def profile(raw):
+    return {'bios': BIOS, 'mode': raw[0], 'fans': [
+        dict(zip(BOUNDS, raw[i:i+5])) for i in (1, 6)]}
+
+
+def encode(data):
+    if (not isinstance(data, dict) or set(data) != {'bios', 'mode', 'fans'}
+            or data['bios'] != BIOS or type(data['mode']) is not int
+            or data['mode'] != MANUAL):
+        raise ValueError(f'requires {BIOS} and Manual PWM Mode (3)')
+    fans = data['fans']
+    if not isinstance(fans, list) or len(fans) != 2:
+        raise ValueError('expected two fan curves')
+    result = bytearray([MANUAL])
+    for fan in fans:
+        if not isinstance(fan, dict) or fan.keys() != BOUNDS.keys():
+            raise ValueError('expected exactly the five fan settings')
+        for key, (low, high) in BOUNDS.items():
+            value = fan[key]
+            if type(value) is not int or not low <= value <= high:
+                raise ValueError(f'{key} must be an integer in {low}..{high}')
+            result.append(value)
+        if not fan['off_temp'] < fan['start_temp'] < fan['full_temp']:
+            raise ValueError('require off_temp < start_temp < full_temp')
+    return bytes(result)
+
+
+def show(fd, as_json):
+    data = profile(settings(fd))
+    sensors = read(fd, 0x70, 11)
+    rpm = [int.from_bytes(sensors[i:i+2], 'big') for i in (6, 9)]
+    if as_json:
+        print(json.dumps(dict(data, temperature=sensors[0], rpm=rpm)), flush=True)
+        return
+    mode = {2: 'Automatic (inferred)', 3: 'Manual PWM'}.get(data['mode'], 'Unknown')
+    print(f"{BIOS} | {mode} ({data['mode']}) | CPU {sensors[0]} °C")
+    print(f"{'':18}{'Fan 1':>9}{'Fan 2':>9}\n{'RPM':18}{rpm[0]:9}{rpm[1]:9}")
+    for key in BOUNDS:
+        label = key.replace('_', ' ') + (' °C' if key.endswith('temp') else '')
+        print(f"{label:18}{data['fans'][0][key]:9}{data['fans'][1][key]:9}")
+    print(flush=True)
+
+
+def plan(before, after):
+    # Lower thresholds from left to right; raise them from right to left.
+    # This keeps off < start < full even between byte writes.
+    for i in range(1, 11):
+        if after[i] < before[i]:
+            yield i
+    for i in range(10, 0, -1):
+        if after[i] > before[i]:
+            yield i
+
+
+def change(fd, before, after, duration):
+    expected = bytearray(before)
+    attempted = []
+    try:
+        for i in plan(before, after):
+            if settings(fd) != expected:
+                raise OSError('configuration changed concurrently')
+            attempted.append(i)
+            expected[i] = after[i]
+            if os.pwrite(fd, after[i:i+1], BASE+i) != 1 or settings(fd) != expected:
+                raise OSError(f'write verification failed at {BASE+i:#x}')
+        if duration is None:
+            attempted.clear()  # Commit only after all writes verified.
+        else:
+            for _ in range(duration):
+                if settings(fd) != after or not 1 <= read(fd, 0x70, 1)[0] < 85:
+                    raise OSError('configuration changed or temperature outside test limits')
+                time.sleep(1)
+    finally:
+        if attempted:
+            for i in reversed(attempted):
+                try:
+                    os.pwrite(fd, before[i:i+1], BASE+i)
+                except OSError:
+                    continue  # Still try to restore the other bytes.
+            if settings(fd) != before:
+                raise OSError('RESTORE FAILED: check fan cooling and BIOS settings immediately')
+            print('Original curves restored.', file=sys.stderr)
+
+
+def edit(args):
+    with device(False) as fd:
+        before = settings(fd)
+    data = profile(before)
+    encode(data)  # Never modify a configuration we cannot safely restore.
+    if args.command == 'apply':
+        if args.file == '-':
+            data = json.load(sys.stdin)
+        else:
+            with open(args.file, encoding='utf-8') as source:
+                data = json.load(source)
+    else:
+        updates = {k: vars(args)[k] for k in BOUNDS if vars(args)[k] is not None}
+        if not updates:
+            raise ValueError('specify at least one setting')
+        for number, fan in enumerate(data['fans'], 1):
+            if args.fan in ('all', str(number)):
+                fan.update(updates)
+    after = encode(data)
+    if after == before:
+        print('No changes.')
+        return
+    if before[6:] != after[6:] and not (args.experimental_fan2 or args.dry_run):
+        raise ValueError('Fan 2 mapping is inferred; requires --experimental-fan2')
+    for i in plan(before, after):
+        fan, key = divmod(i-1, 5)
+        print(f'Fan {fan+1} {list(BOUNDS)[key]}: {before[i]} -> {after[i]}', flush=True)
+    if args.dry_run:
+        print('Dry run: no writes.')
+        return
+    # Reopen only for a validated change. change() checks the snapshot again.
+    with device(True) as fd:
+        if not 1 <= read(fd, 0x70, 1)[0] < 85:
+            raise OSError('invalid or high CPU temperature; refusing changes')
+        change(fd, before, after, args.duration)
+    if args.duration is None:
+        print('Settings written and verified.')
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    commands = parser.add_subparsers(dest='command', required=True)
+    for name in ('status', 'monitor'):
+        sub = commands.add_parser(name)
+        sub.add_argument('--json', action='store_true')
+        if name == 'monitor':
+            sub.add_argument('--interval', type=float, default=2, help='seconds between readings')
+    commands.add_parser('export', help='print the current configuration as JSON')
+    for name in ('set', 'apply'):
+        sub = commands.add_parser(name, allow_abbrev=False)
+        if name == 'apply':
+            sub.add_argument('file', help='exported JSON file or - for stdin')
+        else:
+            sub.add_argument('--fan', choices=['1', '2', 'all'], required=True)
+            for key, (low, high) in BOUNDS.items():
+                sub.add_argument('--'+key.replace('_', '-'), type=int, help=f'{low}..{high}')
+        sub.add_argument('--dry-run', action='store_true', help='preview without writes')
+        sub.add_argument('--experimental-fan2', action='store_true', help='allow inferred Fan 2 writes')
+        sub.add_argument('--duration', type=int, help='restore after 1..3600 seconds')
+    args = parser.parse_args(argv)
+    identify()
+    if args.command in ('set', 'apply'):
+        if args.duration is not None and not 1 <= args.duration <= 3600:
+            raise ValueError('duration must be 1..3600 seconds')
+        edit(args)
+    elif args.command == 'export':
+        with device(False) as fd:
+            print(json.dumps(profile(settings(fd)), indent=2))
+    else:
+        if args.command == 'monitor' and not 0.5 <= args.interval <= 3600:
+            raise ValueError('interval must be 0.5..3600 seconds')
+        with device(False) as fd:
+            while True:
+                show(fd, args.json)
+                if args.command == 'status':
+                    break
+                time.sleep(args.interval)
+
+
+def interrupt(signum, frame):
+    raise KeyboardInterrupt
+
+
+if __name__ == '__main__':
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, interrupt)
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f'error: {error}')

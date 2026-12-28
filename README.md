@@ -1,0 +1,32 @@
+# evo-x3-fan-control
+
+Experimental Linux fan curve control for the GMKtec EVO-X3. One Python 3.9+ executable, standard library only. No pip, daemon, custom driver or build. Requires root, `modprobe`, kernel `ec_sys` and mounted debugfs. Only `EVO-X3_V1.01` is supported. Select **Manual PWM Mode** in BIOS before editing. The firmware still controls speed; this is not a fixed-RPM controller.
+
+## Usage
+
+Review the script before running it as root. Download `evo-x3-fan-control` and `chmod +x evo-x3-fan-control`, or use the executable in this checkout.
+
+```sh
+sudo ./evo-x3-fan-control status
+sudo ./evo-x3-fan-control status --json
+sudo ./evo-x3-fan-control monitor --interval 2
+sudo ./evo-x3-fan-control export > original.json
+sudo ./evo-x3-fan-control set --fan 1 --slope 3 --dry-run
+sudo ./evo-x3-fan-control set --fan 1 --slope 3 --duration 10
+sudo ./evo-x3-fan-control set --fan all --off-temp 45 --start-temp 50 --full-temp 80 --start-pwm 15 --slope 5 --dry-run
+sudo ./evo-x3-fan-control apply original.json --dry-run
+```
+
+Remove `--dry-run` to write. `--fan` accepts `1`, `2`, `all`. Both `apply` and `set` accept `--duration SECONDS` for temporary changes. Without it, the curve stays in the EC until changed or reset by firmware. Reboot persistence isn't guaranteed. `monitor --json` outputs one JSON object per line. Ctrl+C stops monitoring. Export before editing; keep a known-good BIOS configuration.
+
+## Safety and scope
+
+EC writes can interfere with cooling. Supervise changes, especially under load. Fan 2 configuration is inferred, not independently tested: add `--experimental-fan2` to commit changes affecting it. No raw register writes, BIOS mode changes or flash updates. See [register map and bounds](docs/ec-register-map.md).
+
+The tool validates both curves, serializes edits, verifies readback and attempts rollback on failure or interruption. Timed edits restore the original settings at expiry. This is not hardware atomicity: a crash, SIGKILL, failed EC write or power loss can prevent recovery. If restoration fails, stop heavy workloads and check cooling in BIOS. Never run another EC writer alongside this tool. Readback alone does not prove a physical response.
+
+The CLI loads `ec_sys` on demand and unloads it if it was not already present. A preloaded read-only module is left alone and edits are refused. A preloaded writable module stays writable. Stop `monitor` before making changes; an exclusive lock under `/run` protects each session. If `ec0/io` is unavailable, check kernel support, debugfs and kernel lockdown. Do not disable security protections to force access.
+
+## Development
+
+`python3 -B -m unittest discover -s tests -v` runs the simulated EC tests without root or hardware. The standalone script contains the CLI, hardware access and curve validation. Check `status` and `--dry-run` on supported hardware; don't use real writes as automated tests.
