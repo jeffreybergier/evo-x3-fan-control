@@ -32,6 +32,10 @@ The tool validates both curves, serializes edits, verifies readback and attempts
 
 The CLI loads `ec_sys` on demand and unloads it if it was not already present. A preloaded read-only module is left alone and edits are refused. A preloaded writable module stays writable. Stop `monitor` before making changes; an exclusive lock under `/run` protects each session. If `ec0/io` is unavailable, check kernel support, debugfs and kernel lockdown. Do not disable security protections to force access.
 
+## Optional C daemon: `evo-x3-fand`
+
+To reduce rapid fan changes during bursty workloads, try the [experimental smoother](docs/daemon.md). It raises the starting PWM as the system heats up, holds extra airflow between bursts and releases it slowly. It does **not** cap emergency fan speed. Build with `make -C daemon`. Start with `--replay` or read-only `--observe`; only `--control` writes. The Python utility remains standalone.
+
 ## Development
 
 `python3 -B -m unittest discover -s tests -v` runs the simulated EC tests without root or hardware. The standalone script contains the CLI, hardware access and curve validation. Check `status` and `--dry-run` on supported hardware; don't use real writes as automated tests.

@@ -1,0 +1,14 @@
+[Unit]
+Description=GMKtec EVO-X3 experimental fan curve smoother
+After=systemd-modules-load.service
+ConditionPathExists=/sys/kernel/debug/ec/ec0/io
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/evo-x3-fand --control
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+ProtectHome=yes
+PrivateTmp=yes
+# Do not restart and mistake an elevated PWM for the original baseline.
+Restart=no
