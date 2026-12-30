@@ -17,16 +17,16 @@ static void test_curve(void)
     assert(p.target == 4100 && p.fan[0].pwm == 89 && p.fan[1].pwm == 90);
     step(&p, 90, 0, 0);
     assert(p.target == 4300 && p.fan[0].pwm == 100 && p.fan[1].pwm == 100);
-    for (int i = 0; i < 30; i++) {
+    for (int i = 0; i < 20; i++) {
         step(&p, 66, 4250, 4240);
         assert(p.target == 4300 && p.fan[0].pwm == 100);
     }
     step(&p, 66, 4200, 4200);
-    assert(p.target == 4285);
+    assert(p.target == 4270);
     /* Simulate a full cooldown without a firmware stop. */
-    for (int i = 2; i <= 213; i++) {
+    for (int i = 2; i <= 106; i++) {
         step(&p, 45, 1900, 1900);
-        assert(p.target == 4300 - 15*i);
+        assert(p.target == 4300 - 30*i);
     }
     step(&p, 45, 1100, 1100);
     assert(p.target == IDLE_RPM && p.fan[0].pwm == 15 && p.fan[1].pwm == 15);
@@ -73,23 +73,25 @@ static void test_ec(void)
     expected[4] = 25;
     assert(pwrite(fd, expected, 11, BASE) == 11);
     assert(begin(&c, fd));
-    assert(!update(&c, fd, 80, 101));
-    assert(!update(&c, fd, 14, 20));
-    assert(update(&c, fd, 20, 20));
-    expected[1] = expected[6] = 30;
+    assert(!update(&c, fd, 80, 101, true));
+    assert(!update(&c, fd, 14, 20, true));
+    assert(update(&c, fd, 20, 20, true));
+    expected[1] = expected[6] = 20;
+    expected[2] = expected[7] = 25;
     expected[9] = 20;
     expected[5] = expected[10] = 0;
     assert(pread(fd, data, 11, BASE) == 11 && !memcmp(data, expected, 11));
-    assert(update(&c, fd, 100, 96));
+    assert(update(&c, fd, 100, 96, true));
     assert(restore(&c, fd));
     expected[1] = expected[6] = 40;
+    expected[2] = expected[7] = 50;
     expected[9] = 15;
     expected[5] = expected[10] = 1;
     assert(pread(fd, data, 11, BASE) == 11 && !memcmp(data, expected, 11));
-    assert(update(&c, fd, 35, 36));
+    assert(update(&c, fd, 35, 36, true));
     unsigned char other = 31;
     assert(pwrite(fd, &other, 1, BASE+4) == 1);
-    assert(!update(&c, fd, 36, 37));
+    assert(!update(&c, fd, 36, 37, true));
     assert(!restore(&c, fd));
     assert(pread(fd, data, 11, BASE) == 11 && data[4] == other && data[9] == 15);
     assert(data[5] == 1 && data[10] == 1 && data[1] == 40 && data[6] == 40);
@@ -111,21 +113,76 @@ static void test_partial_restore(void)
     assert(pwrite(fd, stock, 11, BASE) == 11 && begin(&c, fd));
     /* A crash during the first off-threshold write must also recover. */
     c.pending = 1;
-    c.value = 30;
+    c.value = 20;
     assert(pwrite(fd, &c.value, 1, BASE+1) == 1);
     assert(restore(&c, fd));
-    assert(update(&c, fd, 85, 90));
+    assert(update(&c, fd, 85, 90, true));
     /* Last journal entry reached the guard, but no confirmation followed. */
     c.pending = 4;
     c.value = 95;
     assert(pwrite(fd, &c.value, 1, BASE+4) == 1);
     assert(restore(&c, fd));
-    assert(update(&c, fd, 85, 90));
+    assert(update(&c, fd, 85, 90, true));
     unsigned char other = 3;
     assert(pwrite(fd, &other, 1, BASE+5) == 1);
     assert(!restore(&c, fd));
     assert(pread(fd, data, 11, BASE) == 11);
     assert(data[4] == 85 && data[5] == 3 && data[9] == 15 && data[10] == 1);
+    /* Never raise off to 40 if a foreign start setting would invert the pair. */
+    assert(pwrite(fd, stock, 11, BASE) == 11 && begin(&c, fd));
+    assert(update(&c, fd, 60, 60, true));
+    other = 35;
+    assert(pwrite(fd, &other, 1, BASE+2) == 1);
+    assert(!restore(&c, fd));
+    assert(pread(fd, data, 11, BASE) == 11);
+    assert(data[1] == 20 && data[2] == 35 && data[6] == 40 && data[7] == 50);
+    fclose(file);
+}
+
+static void test_threshold_cycle(void)
+{
+    FILE *file = tmpfile();
+    assert(file);
+    int fd = fileno(file);
+    struct controller c;
+    struct policy p = {0};
+    assert(pwrite(fd, stock, 11, BASE) == 11 && begin(&c, fd));
+    for (int n = 0; n < 2; n++) {
+        step(&p, 49, 0, 0);
+        assert(apply_sample(&c, fd, &p, 49, 0, 0));
+        assert(c.expected[1] == 40 && c.expected[7] == 50 && !c.expected[5]);
+        step(&p, 50, 0, 0);
+        assert(apply_sample(&c, fd, &p, 50, 0, 0));
+        assert(c.expected[1] == 20 && c.expected[7] == 25);
+        step(&p, 90, 1050, 1100);
+        assert(apply_sample(&c, fd, &p, 90, 1050, 1100));
+        if (!n) {
+            for (int i = 0; i < 40; i++) {
+                step(&p, 36, 3500, 3500);
+                assert(apply_sample(&c, fd, &p, 36, 3500, 3500));
+            }
+            assert(c.expected[4] < 100);
+            step(&p, 92, 3500, 3500);
+            assert(apply_sample(&c, fd, &p, 92, 3500, 3500));
+            assert(c.expected[4] == 100 && c.expected[9] == 100);
+        }
+        for (int i = 0; i < 127; i++) {
+            step(&p, 36, 1080, 2100);
+            assert(apply_sample(&c, fd, &p, 36, 1080, 2100));
+            assert(c.expected[1] == 20 && c.expected[2] == 25);
+            assert(c.expected[6] == 20 && c.expected[7] == 25);
+            assert(c.expected[3] == 90 && c.expected[8] == 90);
+        }
+        assert(c.expected[4] == 15 && c.expected[9] == 15);
+        step(&p, 42, 1100, 1100);
+        assert(apply_sample(&c, fd, &p, 42, 1100, 1100));
+        assert(c.expected[1] == 20 && c.expected[7] == 25);
+        step(&p, 40, 1100, 1100);
+        assert(apply_sample(&c, fd, &p, 40, 1100, 1100));
+        assert(c.expected[1] == 40 && c.expected[2] == 50);
+        assert(c.expected[6] == 40 && c.expected[7] == 50);
+    }
+    assert(restore(&c, fd));
     fclose(file);
 }
 
@@ -147,7 +204,7 @@ static void test_crash(void)
     }
     assert(kill(pid, SIGKILL) == 0 && waitpid(pid, &status, 0) == pid && WIFSIGNALED(status));
     assert(!data[5] && !data[10] && data[4] == 100 && data[9] == 100);
-    assert(data[1] == 30 && data[6] == 30);
+    assert(data[1] == 20 && data[6] == 20 && data[2] == 25 && data[7] == 25);
     for (int i = 0; i < 300; i++) {
         assert(pread(fd, data, 11, BASE) == 11);
         if (!memcmp(data, stock, 11)) break;
@@ -163,6 +220,7 @@ int main(void)
     test_feedback();
     test_ec();
     test_partial_restore();
+    test_threshold_cycle();
     test_crash();
     return 0;
 }

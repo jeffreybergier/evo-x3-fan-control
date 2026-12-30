@@ -34,7 +34,7 @@ The CLI loads `ec_sys` on demand and unloads it if it was not already present. A
 
 ## Optional C daemon: `evo-x3-fand`
 
-To reduce rapid fan changes during bursty workloads, try the [experimental smoother](docs/daemon.md). V4.2 temporarily lowers both off thresholds from 40°C to 30°C, sets both slopes to zero, uses calibrated start PWM (15–100) and tachometer feedback to track a shared RPM target, holds extra airflow between bursts and releases it slowly. **Supervise it: a hang or failed restoration can leave cooling low until the firmware override.** Fewer sudden changes can mean more sustained fan noise. It does **not** cap emergency fan speed. Build with `make -C daemon`. Start with `--replay` or read-only `--observe`; only `--control` writes. The Python utility remains standalone.
+To reduce rapid fan changes during bursty workloads, try the [experimental smoother](docs/daemon.md). V4.3 temporarily lowers both fans' off/start thresholds from 40/50°C to 20/25°C during active cooling and cooldown, sets both slopes to zero, uses calibrated start PWM (15–100) and tachometer feedback to track a shared RPM target, holds extra airflow between bursts and releases it slowly. **Supervise it: a hang or failed restoration can leave cooling low until the firmware override.** Fewer sudden changes can mean more sustained fan noise. It does **not** cap emergency fan speed. Build with `make -C daemon`. Start with `--replay` or read-only `--observe`; only `--control` writes. The Python utility remains standalone.
 
 ## Development
 

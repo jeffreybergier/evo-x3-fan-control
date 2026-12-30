@@ -69,33 +69,57 @@ static bool notify(const struct controller *c)
     return c->guard < 0 || send(c->guard, c, sizeof *c, MSG_NOSIGNAL | MSG_DONTWAIT) == sizeof *c;
 }
 
-static bool update(struct controller *c, int fd, int first, int second)
+static bool set_byte(struct controller *c, int fd, int index, int value)
+{
+    if (value == c->expected[index]) return true;
+    c->pending = index;
+    c->value = value;
+    if (!notify(c) || pwrite(fd, &c->value, 1, BASE+index) != 1) return false;
+    c->expected[index] = c->value;
+    c->pending = 0;
+    return unchanged(c, fd);
+}
+
+static bool update(struct controller *c, int fd, int first, int second, bool active)
 {
     if (first < MIN_PWM || first > MAX_PWM || second < MIN_PWM || second > MAX_PWM ||
         !unchanged(c, fd)) return false;
-    /* Lower both off thresholds and establish PWMs before slope zero. */
-    const struct { int index, value; } changes[] = {
-        {1, 30}, {6, 30}, {4, floor_pwm(c, 4, first)}, {9, floor_pwm(c, 9, second)},
-        {5, 0}, {10, 0}
-    };
-    for (size_t j = 0; j < sizeof changes / sizeof changes[0]; j++) {
-        int i = changes[j].index;
-        if (changes[j].value == c->expected[i]) continue;
-        c->pending = i;
-        c->value = changes[j].value;
-        if (!notify(c) || pwrite(fd, &c->value, 1, BASE+i) != 1) return false;
-        c->expected[i] = c->value;
-        c->pending = 0;
-        if (!unchanged(c, fd)) return false;
+    /* Preserve off < start even between individual writes. On the way
+     * down, apply minimum PWM while the EC still evaluates changes. */
+    if (!set_byte(c, fd, 4, floor_pwm(c, 4, first)) ||
+        !set_byte(c, fd, 9, floor_pwm(c, 9, second))) return false;
+    for (int off = 1; off <= 6; off += 5) {
+        int start = off+1;
+        if (active) {
+            if (!set_byte(c, fd, off, 20) || !set_byte(c, fd, start, 25)) return false;
+        } else {
+            if (!set_byte(c, fd, start, c->original[start]) ||
+                !set_byte(c, fd, off, c->original[off])) return false;
+        }
     }
+    if (!set_byte(c, fd, 5, 0) || !set_byte(c, fd, 10, 0)) return false;
     return notify(c); /* Also detect guard loss during steady operation. */
+}
+
+/* The EC can latch its last speed below the start threshold. Keep the
+ * lower pair through cooldown, until both tachs are near their PWM floors. */
+static bool apply_sample(struct controller *c, int fd, const struct policy *p,
+                         int temp, int first, int second)
+{
+    bool active = c->expected[1] == 20;
+    if (temp >= 50) active = true;
+    else if (!first && !second) active = false;
+    else if (temp <= 40 && p->target == IDLE_RPM &&
+             calibrated(0, first - 150) <= c->original[4] &&
+             calibrated(1, second - 150) <= c->original[9]) active = false;
+    return update(c, fd, p->fan[0].pwm, p->fan[1].pwm, active);
 }
 
 /* Don't overwrite another writer's value or write into a changed mode. */
 static bool restore(struct controller *c, int fd)
 {
     unsigned char now[11];
-    const int indices[] = {5, 10, 4, 9, 1, 6}; /* Restore off thresholds last. */
+    const int indices[] = {5, 10, 4, 9, 2, 7, 1, 6}; /* Start before off. */
     for (size_t j = 0; j < sizeof indices / sizeof indices[0]; j++) {
         int i = indices[j];
         if (pread(fd, now, 11, BASE) != 11 || now[0] != 3) return false;
@@ -103,6 +127,8 @@ static bool restore(struct controller *c, int fd)
         if (now[i] != c->expected[i] && !(i == c->pending && now[i] == c->value)) continue;
         /* Never lower PWM while slope restoration is unverified. */
         if ((i == 4 || i == 9) && now[i+1] != c->original[i+1]) continue;
+        if ((i == 1 || i == 6) && now[i+1] <= c->original[i]) continue;
+        if ((i == 2 || i == 7) && (now[i-1] >= c->original[i] || now[i+1] <= c->original[i])) continue;
         if (pwrite(fd, c->original+i, 1, BASE+i) != 1) perror("restore fan curve");
     }
     if (pread(fd, now, 11, BASE) != 11 || memcmp(now, c->original, 11)) return false;
@@ -199,7 +225,7 @@ static int run(int fd, bool control)
         step(&p, t, first, second);
         int duty1 = floor_pwm(&c, 4, p.fan[0].pwm);
         int duty2 = floor_pwm(&c, 9, p.fan[1].pwm);
-        if (control ? !update(&c, fd, duty1, duty2) : !unchanged(&c, fd)) {
+        if (control ? !apply_sample(&c, fd, &p, t, first, second) : !unchanged(&c, fd)) {
             fprintf(stderr, "EC access failed or settings changed externally\n");
             status = 1;
             break;
