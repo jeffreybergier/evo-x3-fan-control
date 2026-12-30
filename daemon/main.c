@@ -1,5 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
+#include <errno.h>
 #include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -16,6 +19,8 @@
 
 struct controller {
     unsigned char original[11], expected[11];
+    int guard, pending;
+    unsigned char value;
 };
 
 static volatile sig_atomic_t stopping;
@@ -35,6 +40,7 @@ static bool matches(const char *path, const char *value)
 
 static bool begin(struct controller *c, int fd)
 {
+    *c = (struct controller){.guard = -1};
     unsigned char *p = c->original;
     if (pread(fd, p, 11, BASE) != 11 || p[0] != 3) return false;
     for (int i = 1; i <= 6; i += 5) {
@@ -56,32 +62,77 @@ static int floor_pwm(const struct controller *c, int index, int request)
     return request > c->original[index] ? request : c->original[index];
 }
 
+/* Journal the old and proposed byte before issuing a write. The reader
+ * inherits the EC descriptor and exclusive lock, even on SIGKILL. */
+static bool notify(const struct controller *c)
+{
+    return c->guard < 0 || send(c->guard, c, sizeof *c, MSG_NOSIGNAL | MSG_DONTWAIT) == sizeof *c;
+}
+
 static bool update(struct controller *c, int fd, int first, int second)
 {
     if (first < MIN_PWM || first > MAX_PWM || second < MIN_PWM || second > MAX_PWM ||
         !unchanged(c, fd)) return false;
-    for (int i = 4; i <= 9; i += 5) {
-        unsigned char value = floor_pwm(c, i, i == 4 ? first : second);
-        if (value == c->expected[i]) continue;
-        if (pwrite(fd, &value, 1, BASE+i) != 1) return false;
-        c->expected[i] = value;
+    const int indices[] = {4, 9, 5, 10}; /* Both PWMs before slope zero. */
+    const int values[] = {floor_pwm(c, 4, first), floor_pwm(c, 9, second), 0, 0};
+    for (int j = 0; j < 4; j++) {
+        int i = indices[j];
+        if (values[j] == c->expected[i]) continue;
+        c->pending = i;
+        c->value = values[j];
+        if (!notify(c) || pwrite(fd, &c->value, 1, BASE+i) != 1) return false;
+        c->expected[i] = c->value;
+        c->pending = 0;
         if (!unchanged(c, fd)) return false;
     }
-    return true;
+    return notify(c); /* Also detect guard loss during steady operation. */
 }
 
 /* Don't overwrite another writer's value or write into a changed mode. */
 static bool restore(struct controller *c, int fd)
 {
     unsigned char now[11];
-    for (int i = 4; i <= 9; i += 5) {
-        if (c->original[i] == c->expected[i]) continue;
+    const int indices[] = {5, 10, 4, 9};
+    for (int j = 0; j < 4; j++) {
+        int i = indices[j];
         if (pread(fd, now, 11, BASE) != 11 || now[0] != 3) return false;
-        if (now[i] == c->expected[i] && pwrite(fd, c->original+i, 1, BASE+i) != 1)
-            perror("restore start PWM");
+        if (now[i] == c->original[i]) continue;
+        if (now[i] != c->expected[i] && !(i == c->pending && now[i] == c->value)) continue;
+        /* Never lower PWM while slope restoration is unverified. */
+        if (j >= 2 && now[i+1] != c->original[i+1]) continue;
+        if (pwrite(fd, c->original+i, 1, BASE+i) != 1) perror("restore fan curve");
     }
+    if (pread(fd, now, 11, BASE) != 11 || memcmp(now, c->original, 11)) return false;
     memcpy(c->expected, c->original, 11);
-    return unchanged(c, fd);
+    c->pending = 0;
+    return true;
+}
+
+static pid_t start_guard(struct controller *c, int fd)
+{
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair)) return -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pair[0]);
+        struct controller last = *c, next;
+        for (;;) {
+            ssize_t n = recv(pair[1], &next, sizeof next, 0);
+            if (n < 0 && errno == EINTR) continue;
+            if (n != sizeof next) break;
+            last = next;
+        }
+        /* EOF follows normal shutdown or loss of the controller. */
+        if (!restore(&last, fd)) {
+            fprintf(stderr, "recovery could not verify BIOS curves; check cooling immediately\n");
+            _exit(1);
+        }
+        _exit(0);
+    }
+    close(pair[1]);
+    if (pid < 0) close(pair[0]);
+    else c->guard = pair[0];
+    return pid;
 }
 
 static void report(unsigned long sample, int temp, int a, int b, int first, int second, int target)
@@ -123,6 +174,11 @@ static int run(int fd, bool control)
         fprintf(stderr, "requires manual curves 40/50/90, starting PWM 15..45, slope 1\n");
         return 1;
     }
+    pid_t guard = control ? start_guard(&c, fd) : 0;
+    if (guard < 0) {
+        perror("start recovery process");
+        return 1;
+    }
     while (!stopping) {
         unsigned char b[11];
         if (pread(fd, b, sizeof b, 0x70) != sizeof b) {
@@ -149,9 +205,21 @@ static int run(int fd, bool control)
         struct timespec delay = {1,0};
         nanosleep(&delay, NULL);
     }
-    if (control && !restore(&c, fd)) {
-        fprintf(stderr, "could not verify original settings; check BIOS and cooling\n");
-        return 1;
+    if (control) {
+        if (!restore(&c, fd)) {
+            fprintf(stderr, "could not verify original settings; check BIOS and cooling\n");
+            status = 1;
+        } else {
+            notify(&c);
+        }
+        close(c.guard);
+        int result;
+        pid_t done;
+        do { done = waitpid(guard, &result, 0); } while (done < 0 && errno == EINTR);
+        if (done != guard || !WIFEXITED(result) || WEXITSTATUS(result)) {
+            fprintf(stderr, "recovery process failed; check cooling\n");
+            status = 1;
+        }
     }
     return status;
 }
