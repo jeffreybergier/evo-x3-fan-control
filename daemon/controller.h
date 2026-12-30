@@ -80,11 +80,11 @@ static void step(struct policy *p, int temp, int first, int second)
     if (request >= p->target) {
         int rise = temp >= 85 ? HOT_RPM : temp >= 80 ? 300 : temp >= 75 ? 120 : 30;
         p->target = clamp(request, IDLE_RPM, p->target + rise);
-        p->hold = 60;
+        p->hold = 30;
     } else if (p->hold) {
         p->hold--;
     } else {
-        p->target = clamp(p->target - 8, request, HOT_RPM);
+        p->target = clamp(p->target - 15, request, HOT_RPM);
     }
     correct(&p->fan[0], 0, p->target, first);
     correct(&p->fan[1], 1, p->target, second);

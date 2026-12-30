@@ -17,12 +17,21 @@ static void test_curve(void)
     assert(p.target == 4100 && p.fan[0].pwm == 89 && p.fan[1].pwm == 90);
     step(&p, 90, 0, 0);
     assert(p.target == 4300 && p.fan[0].pwm == 100 && p.fan[1].pwm == 100);
-    for (int i = 0; i < 60; i++) {
+    for (int i = 0; i < 30; i++) {
         step(&p, 66, 4250, 4240);
         assert(p.target == 4300 && p.fan[0].pwm == 100);
     }
     step(&p, 66, 4200, 4200);
-    assert(p.target == 4292);
+    assert(p.target == 4285);
+    /* Simulate a full cooldown without a firmware stop. */
+    for (int i = 2; i <= 213; i++) {
+        step(&p, 45, 1900, 1900);
+        assert(p.target == 4300 - 15*i);
+    }
+    step(&p, 45, 1100, 1100);
+    assert(p.target == IDLE_RPM && p.fan[0].pwm == 15 && p.fan[1].pwm == 15);
+    step(&p, 90, 1100, 1100);
+    assert(p.target == HOT_RPM);
     step(&p, 41, 0, 0);
     assert(p.target == 1100 && p.fan[0].pwm == 15 && p.fan[1].pwm == 15);
     step(&p, 58, 958, 1000);
