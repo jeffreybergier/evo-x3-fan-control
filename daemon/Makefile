@@ -18,4 +18,11 @@ test: test-fand evo-x3-fand
 clean:
 	rm -f test-fand evo-x3-fand
 
-.PHONY: test clean all
+# Stage with DESTDIR for packaging. Never start a service or install APU tools.
+install: evo-x3-fand
+	install -Dm755 evo-x3-fand $(DESTDIR)/usr/local/sbin/evo-x3-fand
+	install -Dm755 ../evo-x3-fan-control $(DESTDIR)/usr/local/sbin/evo-x3-fan-control
+	install -Dm755 ec-module $(DESTDIR)/usr/local/libexec/evo-x3-ec-module
+	install -Dm644 evo-x3-fand.service $(DESTDIR)/etc/systemd/system/evo-x3-fand.service
+
+.PHONY: test clean all install

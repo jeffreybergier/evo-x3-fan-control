@@ -8,7 +8,7 @@ Reduce repeated speed changes during bursty CPU and inference work, not necessar
 2. Track one RPM target for both fans. Raise it normally by at most 30 RPM per second, bypass that limit for high temperatures, hold peaks for 20 seconds and release at 30 RPM per second. Use separate calibration tables and tachometer trims. Write only off/start temperatures, starting PWM (15–100) and slope, verifying the complete configuration after every command. The limits apply to targets, not guaranteed physical speeds.
 3. Stop on lost sensors, stalled fans under load or external changes. Restore owned changes on shutdown with a separate recovery process for controller crashes. Test with synthetic inputs, a fake EC, recorded workloads and live observation before trying writes.
 
-Build: `make -C daemon`. Test: `make -C daemon test` and `python3 -B -m unittest discover -s tests`. Policy lives in `daemon/controller.h`, Linux I/O and replay in `daemon/main.c`, tests in `daemon/test.c`. No third-party libraries.
+Build: `make -C daemon`. Test: `make -C daemon test` and `python3 -B -m unittest discover -s tests`. Policy lives in `daemon/controller.h`, Linux I/O and replay in `daemon/main.c`, tests in `daemon/test.c`. No third-party libraries. Build on Linux with a libc exposing `<sys/pidfd.h>`, `pidfd_open` and `pidfd_send_signal`. Control refuses to start without a working pidfd.
 
 ## Try it without writes
 
@@ -56,6 +56,45 @@ sudo ./evo-x3-fan-control status
 
 Supervise the first run. Do not unload a module owned by another service. The daemon never loads/unloads drivers itself. **Write support is system-wide until disabled or unloaded.** It establishes both starting PWMs (`0x54`, `0x59`) before setting slopes (`0x55`, `0x5A`) to zero. It lowers off (`0x51`, `0x56`) before start (`0x52`, `0x57`), and raises start before off. SIGINT, SIGTERM, SIGHUP or errors trigger immediate restoration of slopes before lowering PWM, then restoration of start and off. This bypasses gradual cooldown. Restoration checks mode and byte ownership and verifies the final block. Do not run another EC writer.
 
-In control mode a child inherits the lock and EC descriptor. The controller sends it the intended change before each write and the confirmed state each cycle. On socket closure, including controller-only SIGKILL, the child checks and attempts to restore owned settings. Guard loss makes the controller stop on its next failed send. **This is not a hang watchdog.** A frozen controller, killing both processes, external changes or failed EC I/O can leave slope zero active. Stop before suspend. Supervise live use. If restoration fails, stop workloads, check cooling and reboot to reload BIOS curves; verify against `before.json`. The Python CLI deliberately refuses edits outside its narrower range.
+In control mode a child inherits the lock and EC descriptor. The controller sends it the intended change before each write and the confirmed state each cycle. On socket closure, including controller-only SIGKILL, the child checks and attempts to restore owned settings. Guard loss makes the controller stop on its next failed send. After five seconds without a journal message, the guard uses a pidfd to send SIGKILL only to the original controller. It waits for socket EOF before restoring, so a blocked controller cannot resume writing over recovery. **This is not a hardware watchdog.** Blocked kernel I/O can delay EOF indefinitely. A frozen guard, simultaneous loss of both processes, external changes or failed EC access can leave slope zero active. Stop before suspend. Supervise live use. If restoration fails, stop workloads, check cooling and reboot to reload BIOS curves; verify against `before.json`. The Python CLI deliberately refuses edits outside its narrower range.
 
-For an optional supervised systemd session, install the executable as `/usr/local/sbin/evo-x3-fand` and copy `daemon/evo-x3-fand.service` to `/etc/systemd/system/`. Run `sudo systemctl daemon-reload`, manually load the module as above, then `sudo systemctl start evo-x3-fand` instead of the foreground command. Stop with `sudo systemctl stop evo-x3-fand` **before** unloading the module. The example deliberately does not enable boot activation, automatic restart or persistent EC write access.
+## systemd service
+
+This is an alternative to manual `modprobe` and foreground control. Start with `ec_sys` **unloaded**. Do not run other EC utilities during the session. The service is opt-in, not an unattended deployment guarantee. On Arch it needs systemd, `/usr/bin/python3`, `/usr/bin/modprobe`, debugfs and the build prerequisites above. Review the installed paths below before replacing anything. Stop an earlier version before upgrading.
+
+```sh
+make -C daemon test
+python3 -B -m unittest discover -s tests
+sudo ./evo-x3-fan-control export > before.json
+sudo make -C daemon install
+sudo systemctl daemon-reload
+sudo systemd-analyze verify /etc/systemd/system/evo-x3-fand.service
+# Separate, supervised activation. The install step does not start anything.
+sudo systemctl start evo-x3-fand
+systemctl status evo-x3-fand
+sudo journalctl -b -u evo-x3-fand --no-pager
+```
+
+The pre-start helper checks DMI and refuses a preloaded module. It loads `ec_sys` with system-wide writes enabled for this session only. The controller checks DMI, baseline curves and the write flag again. Only the module helpers get module privileges. The post-stop helper attempts to disable writes and unload the module it claimed, including on startup failure. Do not manually swap or unload it while the service is active. The shared lock excludes the fan CLI. The power helper does not use this lock.
+
+**First-run acceptance:** monitor CPU temperature and both physical fans under light load, then confirm cooldown. Stop and check the journal and exact original curves before relying on longer sessions:
+
+```sh
+sudo systemctl stop evo-x3-fand
+sudo journalctl -b -u evo-x3-fand --no-pager
+test ! -e /sys/module/ec_sys || echo 'Check ec_sys ownership and write support immediately'
+sudo /usr/local/sbin/evo-x3-fan-control export > after.json
+diff -u before.json after.json
+```
+
+An active unit is not proof that the fans are cooling. On any failure, stop heavy work, check the journal and verify restoration. If the module remains, check `/sys/module/ec_sys/parameters/write_support`; do not unload someone else's module. Reboot if the baseline cannot be confirmed. Never start a second controller to recover the first. The unit requests a stop before `sleep.target`; check it after resume and explicitly start again only after verifying the baseline. No automatic restart, boot activation or automatic resume. The guard and module cleanup cannot protect against all crashes or suspend paths.
+
+For packaging use `make -C daemon install DESTDIR=/path/to/staging`. To uninstall, first stop and verify as above, then remove only files installed by this target:
+
+```sh
+sudo rm /etc/systemd/system/evo-x3-fand.service /usr/local/libexec/evo-x3-ec-module
+sudo rm /usr/local/sbin/evo-x3-fand /usr/local/sbin/evo-x3-fan-control
+sudo systemctl daemon-reload
+```
+
+The optional APU tools are installed and removed separately.

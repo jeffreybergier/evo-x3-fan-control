@@ -10,6 +10,15 @@ cli = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'evo-x3-fan-contr
 BASE = bytes.fromhex('03 2d 32 50 0f 05 2d 32 50 0f 05')
 
 
+class ServiceOwnership(unittest.TestCase):
+    def test_exclusive_during_service_start_and_cleanup(self):
+        with patch('builtins.open'), patch('fcntl.flock'), patch.object(Path, 'exists', return_value=True), \
+                patch('os.open', return_value=123), patch('os.close'):
+            with self.assertRaisesRegex(OSError, 'systemd'):
+                with cli['device'](False):
+                    self.fail('CLI accessed service-owned module')
+
+
 class Controller(unittest.TestCase):
     def setUp(self):
         self.mem = bytearray(256)

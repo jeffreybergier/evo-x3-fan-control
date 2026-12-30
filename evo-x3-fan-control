@@ -42,6 +42,8 @@ def device(writable):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise OSError('another instance is using the EC') from None
+        if Path('/run/evo-x3-fand/owned').exists():
+            raise OSError('systemd fan service owns ec_sys; stop it first')
         owned = not MODULE.exists()
         modprobe = shutil.which('modprobe', path='/usr/sbin:/usr/bin:/sbin:/bin')
         if owned and not modprobe:

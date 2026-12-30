@@ -1,0 +1,49 @@
+#!/usr/bin/python3 -I
+"""systemd-only ec_sys setup/cleanup. Never take over a preloaded module."""
+import fcntl
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+
+
+def modprobe(*args):
+    subprocess.run(['/usr/bin/modprobe', *args], check=True)
+
+
+def unload(module, probe):
+    try:
+        (module / 'parameters/write_support').write_text('0')
+    finally:
+        probe('-r', 'ec_sys')
+
+
+def manage(action, module, marker, probe):
+    if action == 'start':
+        if module.exists():
+            raise RuntimeError('ec_sys already loaded; refusing to take ownership')
+        probe('--first-time', 'ec_sys', 'write_support=1')
+        try:
+            marker.touch(exist_ok=False)
+        except OSError:
+            unload(module, probe)
+            raise
+    elif action == 'stop' and marker.exists():
+        if module.exists():
+            unload(module, probe)
+        marker.unlink()
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] not in (['start'], ['stop']):
+        sys.exit('expected start or stop')
+    action = sys.argv[1]
+    marker = Path('/run/evo-x3-fand/owned')
+    if action == 'start':
+        runpy.run_path('/usr/local/sbin/evo-x3-fan-control')['identify']()
+    elif not marker.exists():
+        sys.exit(0)
+    with open('/run/evo-x3-fan-control.lock', 'a') as lock:
+        # Wait for any final guard restoration before disabling writes.
+        fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if action == 'start' else 0))
+        manage(action, Path('/sys/module/ec_sys'), marker, modprobe)

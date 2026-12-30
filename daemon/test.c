@@ -214,7 +214,7 @@ static void test_threshold_cycle(void)
     fclose(file);
 }
 
-static void test_crash(void)
+static void test_crash(int fault)
 {
     FILE *file = tmpfile();
     assert(file);
@@ -230,7 +230,18 @@ static void test_crash(void)
         if (!data[10]) break;
         nanosleep(&delay, NULL);
     }
-    assert(kill(pid, SIGKILL) == 0 && waitpid(pid, &status, 0) == pid && WIFSIGNALED(status));
+    assert(kill(pid, fault) == 0);
+    /* Bound the test even if a stopped writer is never detected. */
+    int done = 0;
+    for (int i = 0; i < 800 && !done; i++) {
+        done = waitpid(pid, &status, WNOHANG);
+        if (!done) nanosleep(&delay, NULL);
+    }
+    if (!done) {
+        kill(pid, SIGKILL);
+        waitpid(pid, &status, 0);
+    }
+    assert(done == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
     assert(!data[5] && !data[10] && data[4] == 100 && data[9] == 100);
     assert(data[1] == 20 && data[6] == 20 && data[2] == 25 && data[7] == 25);
     for (int i = 0; i < 300; i++) {
@@ -250,6 +261,7 @@ int main(void)
     test_ec();
     test_partial_restore();
     test_threshold_cycle();
-    test_crash();
+    test_crash(SIGKILL);
+    test_crash(SIGSTOP);
     return 0;
 }

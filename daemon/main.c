@@ -1,6 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <sys/pidfd.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <signal.h>
@@ -141,14 +143,36 @@ static pid_t start_guard(struct controller *c, int fd)
 {
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair)) return -1;
+    /* Pin this writer before fork: a timeout must never signal a reused PID. */
+    int writer = pidfd_open(getpid(), 0);
+    if (writer < 0) {
+        close(pair[0]);
+        close(pair[1]);
+        return -1;
+    }
     pid_t pid = fork();
     if (pid == 0) {
         close(pair[0]);
+        struct pollfd journal = {.fd = pair[1], .events = POLLIN};
         struct controller last = *c, next;
         for (;;) {
+            int ready = poll(&journal, 1, 5000);
+            if (ready < 0 && errno == EINTR) continue;
+            if (ready == 0) {
+                /* Wait for EOF even after SIGKILL. Never race a blocked write. */
+                if (pidfd_send_signal(writer, SIGKILL, NULL, 0) && errno != ESRCH)
+                    perror("watchdog could not stop controller");
+                else
+                    fprintf(stderr, "controller heartbeat lost; requesting recovery\n");
+                continue;
+            }
             ssize_t n = recv(pair[1], &next, sizeof next, 0);
             if (n < 0 && errno == EINTR) continue;
-            if (n != sizeof next) break;
+            if (n == 0) break;
+            if (n != sizeof next) {
+                fprintf(stderr, "invalid recovery journal; check cooling immediately\n");
+                _exit(1);
+            }
             last = next;
         }
         /* EOF follows normal shutdown or loss of the controller. */
@@ -158,6 +182,7 @@ static pid_t start_guard(struct controller *c, int fd)
         }
         _exit(0);
     }
+    close(writer);
     close(pair[1]);
     if (pid < 0) close(pair[0]);
     else c->guard = pair[0];
