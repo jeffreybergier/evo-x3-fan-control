@@ -26,8 +26,8 @@ static int interpolate(int x, int left, int right, int a, int b)
 static int demand(int temp)
 {
     static const int points[][2] = {
-        {50, IDLE_RPM}, {60, 1500}, {70, 2000}, {75, 2450},
-        {80, 3000}, {85, 3650}, {88, 4100}, {90, HOT_RPM}
+        {50, IDLE_RPM}, {60, 1500}, {70, 1800}, {75, 2050},
+        {80, 2350}, {85, 3650}, {88, 4100}, {90, HOT_RPM}
     };
     if (temp <= 50) return IDLE_RPM;
     for (unsigned i = 1; i < sizeof points / sizeof points[0]; i++) {
