@@ -73,13 +73,16 @@ static bool update(struct controller *c, int fd, int first, int second)
 {
     if (first < MIN_PWM || first > MAX_PWM || second < MIN_PWM || second > MAX_PWM ||
         !unchanged(c, fd)) return false;
-    const int indices[] = {4, 9, 5, 10}; /* Both PWMs before slope zero. */
-    const int values[] = {floor_pwm(c, 4, first), floor_pwm(c, 9, second), 0, 0};
-    for (int j = 0; j < 4; j++) {
-        int i = indices[j];
-        if (values[j] == c->expected[i]) continue;
+    /* Lower both off thresholds and establish PWMs before slope zero. */
+    const struct { int index, value; } changes[] = {
+        {1, 30}, {6, 30}, {4, floor_pwm(c, 4, first)}, {9, floor_pwm(c, 9, second)},
+        {5, 0}, {10, 0}
+    };
+    for (size_t j = 0; j < sizeof changes / sizeof changes[0]; j++) {
+        int i = changes[j].index;
+        if (changes[j].value == c->expected[i]) continue;
         c->pending = i;
-        c->value = values[j];
+        c->value = changes[j].value;
         if (!notify(c) || pwrite(fd, &c->value, 1, BASE+i) != 1) return false;
         c->expected[i] = c->value;
         c->pending = 0;
@@ -92,14 +95,14 @@ static bool update(struct controller *c, int fd, int first, int second)
 static bool restore(struct controller *c, int fd)
 {
     unsigned char now[11];
-    const int indices[] = {5, 10, 4, 9};
-    for (int j = 0; j < 4; j++) {
+    const int indices[] = {5, 10, 4, 9, 1, 6}; /* Restore off thresholds last. */
+    for (size_t j = 0; j < sizeof indices / sizeof indices[0]; j++) {
         int i = indices[j];
         if (pread(fd, now, 11, BASE) != 11 || now[0] != 3) return false;
         if (now[i] == c->original[i]) continue;
         if (now[i] != c->expected[i] && !(i == c->pending && now[i] == c->value)) continue;
         /* Never lower PWM while slope restoration is unverified. */
-        if (j >= 2 && now[i+1] != c->original[i+1]) continue;
+        if ((i == 4 || i == 9) && now[i+1] != c->original[i+1]) continue;
         if (pwrite(fd, c->original+i, 1, BASE+i) != 1) perror("restore fan curve");
     }
     if (pread(fd, now, 11, BASE) != 11 || memcmp(now, c->original, 11)) return false;

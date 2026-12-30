@@ -76,11 +76,13 @@ static void test_ec(void)
     assert(!update(&c, fd, 80, 101));
     assert(!update(&c, fd, 14, 20));
     assert(update(&c, fd, 20, 20));
+    expected[1] = expected[6] = 30;
     expected[9] = 20;
     expected[5] = expected[10] = 0;
     assert(pread(fd, data, 11, BASE) == 11 && !memcmp(data, expected, 11));
     assert(update(&c, fd, 100, 96));
     assert(restore(&c, fd));
+    expected[1] = expected[6] = 40;
     expected[9] = 15;
     expected[5] = expected[10] = 1;
     assert(pread(fd, data, 11, BASE) == 11 && !memcmp(data, expected, 11));
@@ -90,7 +92,7 @@ static void test_ec(void)
     assert(!update(&c, fd, 36, 37));
     assert(!restore(&c, fd));
     assert(pread(fd, data, 11, BASE) == 11 && data[4] == other && data[9] == 15);
-    assert(data[5] == 1 && data[10] == 1);
+    assert(data[5] == 1 && data[10] == 1 && data[1] == 40 && data[6] == 40);
     expected[0] = 2;
     assert(pwrite(fd, expected, 11, BASE) == 11 && !begin(&c, fd));
     expected[0] = 3;
@@ -107,6 +109,11 @@ static void test_partial_restore(void)
     struct controller c;
     unsigned char data[11];
     assert(pwrite(fd, stock, 11, BASE) == 11 && begin(&c, fd));
+    /* A crash during the first off-threshold write must also recover. */
+    c.pending = 1;
+    c.value = 30;
+    assert(pwrite(fd, &c.value, 1, BASE+1) == 1);
+    assert(restore(&c, fd));
     assert(update(&c, fd, 85, 90));
     /* Last journal entry reached the guard, but no confirmation followed. */
     c.pending = 4;
@@ -140,6 +147,7 @@ static void test_crash(void)
     }
     assert(kill(pid, SIGKILL) == 0 && waitpid(pid, &status, 0) == pid && WIFSIGNALED(status));
     assert(!data[5] && !data[10] && data[4] == 100 && data[9] == 100);
+    assert(data[1] == 30 && data[6] == 30);
     for (int i = 0; i < 300; i++) {
         assert(pread(fd, data, 11, BASE) == 11);
         if (!memcmp(data, stock, 11)) break;
