@@ -41,36 +41,46 @@ static void test_curve(void)
 
 static void test_midrange(void)
 {
-    assert(demand(70) == 1800 && demand(75) == 2050);
-    assert(demand(80) == 2350 && demand(85) == 3650);
     struct policy p = {0};
-    step(&p, 75, 2050, 2050);
-    step(&p, 79, 2050, 2050);
-    assert(p.target == 2170); /* Existing 120 RPM/sample rise limit. */
-    step(&p, 79, 2200, 2200);
-    assert(p.target == 2290);
-    for (int i = 0; i < 20; i++) step(&p, 75, 2290, 2290);
-    assert(p.target == 2290);
-    step(&p, 75, 2290, 2290);
-    assert(p.target == 2260);
-    step(&p, 85, 2250, 2250);
-    assert(p.target == 3650);
+    step(&p, 70, 1800, 1800);
+    step(&p, 75, 1800, 1800);
+    assert(p.target == 1920); /* Existing 120 RPM/sample rise limit. */
+    step(&p, 75, 1920, 1920);
+    assert(p.target == 2040);
+    for (int i = 0; i < 36; i++) {
+        int t = 75 + (i*5)%9;
+        assert(demand(t) == 2100);
+        step(&p, t, 2100, 2100);
+        assert(p.target == 2100 && p.fan[0].pwm == 38 && p.fan[1].pwm == 37);
+    }
+    step(&p, 84, 2100, 2100);
+    assert(p.target == 2300);
+    for (int i = 0; i < 20; i++) step(&p, 80, 2300, 2300);
+    assert(p.target == 2300);
+    step(&p, 80, 2300, 2300);
+    assert(p.target == 2270);
+    const int hot[] = {2700, 3100, 3500, 4100, 4200, 4300};
+    for (int t = 85; t <= 90; t++) {
+        step(&p, t, 2100, 2100);
+        assert(p.target == hot[t-85]);
+    }
+    assert(p.fan[0].pwm == 100 && p.fan[1].pwm == 100);
 }
 
 static void test_feedback(void)
 {
     struct policy p = {0};
-    for (int i = 0; i < 30; i++) step(&p, 80, 2350, 2350);
-    assert(p.target == 2350);
+    for (int i = 0; i < 30; i++) step(&p, 80, 2100, 2100);
+    assert(p.target == 2100);
     int a = p.fan[0].pwm, b = p.fan[1].pwm;
-    assert(a == 44 && b == 43);
+    assert(a == 38 && b == 37);
     for (int i = 0; i < 40; i++) {
-        step(&p, i%2 ? 80 : 55, 2275, 2425);
+        step(&p, i%2 ? 80 : 55, 2025, 2175);
         assert(p.fan[0].pwm == a && p.fan[1].pwm == b);
     }
-    for (int i = 0; i < 10; i++) step(&p, 80, 2050, 2650);
+    for (int i = 0; i < 10; i++) step(&p, 80, 1800, 2400);
     assert(p.fan[0].pwm == a+1 && p.fan[1].pwm == b-1);
-    for (int i = 0; i < 200; i++) step(&p, 80, 2050, 2650);
+    for (int i = 0; i < 200; i++) step(&p, 80, 1800, 2400);
     assert(p.fan[0].pwm == a+3 && p.fan[1].pwm == b-3);
     step(&p, 90, 5000, 5000);
     assert(p.fan[0].pwm == 100 && p.fan[1].pwm == 100);
