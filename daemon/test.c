@@ -67,6 +67,30 @@ static void test_midrange(void)
     assert(p.fan[0].pwm == 100 && p.fan[1].pwm == 100);
 }
 
+static void test_warm_plateau(void)
+{
+    struct policy p = {0};
+    step(&p, 70, 1800, 1800);
+    assert(p.target == 1800);
+    step(&p, 71, 1800, 1800);
+    assert(p.target == 1830);
+    /* A small temperature drop during spin-up must not cancel the plateau. */
+    for (int i = 0; i < 9; i++) step(&p, 69 + i%2, p.target, p.target);
+    assert(p.target == 2100 && p.fan[0].pwm == 38 && p.fan[1].pwm == 37);
+    for (int i = 0; i < 30; i++) {
+        step(&p, 69 + i%2, 2100, 2100);
+        assert(p.target == 2100);
+    }
+    step(&p, 68, 2100, 2100);
+    assert(p.target == 2100 && p.hold == 19);
+    /* Warming to 70 again isn't enough to re-enter the plateau. */
+    for (int i = 0; i < 29; i++) step(&p, 70, p.target, p.target);
+    assert(p.target == 1800);
+    p = (struct policy){0};
+    step(&p, 73, 1980, 1980);
+    assert(p.target == 2100);
+}
+
 static void test_feedback(void)
 {
     struct policy p = {0};
@@ -257,6 +281,7 @@ int main(void)
 {
     test_curve();
     test_midrange();
+    test_warm_plateau();
     test_feedback();
     test_ec();
     test_partial_restore();

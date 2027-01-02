@@ -1,8 +1,11 @@
 #ifndef EVO_CONTROLLER_H
 #define EVO_CONTROLLER_H
 
+#include <stdbool.h>
+
 /* One sample per second. RPM targets are not firmware limits. */
-enum { MIN_PWM = 15, MAX_PWM = 100, IDLE_RPM = 1100, HOT_RPM = 4300 };
+enum { MIN_PWM = 15, MAX_PWM = 100, IDLE_RPM = 1100, WARM_RPM = 2100, HOT_RPM = 4300 };
+enum { WARM_ON_C = 71, WARM_OFF_C = 68 };
 
 struct feedback {
     int pwm, trim, settled;
@@ -10,6 +13,7 @@ struct feedback {
 
 struct policy {
     int target, hold;
+    bool warm_plateau;
     struct feedback fan[2];
 };
 
@@ -27,7 +31,7 @@ static int demand(int temp)
 {
     static const int points[][2] = {
         {50, IDLE_RPM}, {60, 1500}, {70, 1800},
-        {75, 2100}, {83, 2100}, /* Hold pitch across ordinary load spikes. */
+        {WARM_ON_C, WARM_RPM}, {83, WARM_RPM}, /* Avoid dwelling near 2000 RPM. */
         {84, 2300}, {87, 3500}, {88, 4100}, {90, HOT_RPM}
     };
     if (temp <= 50) return IDLE_RPM;
@@ -73,11 +77,17 @@ static void correct(struct feedback *f, int fan, int target, int rpm)
 
 static void step(struct policy *p, int temp, int first, int second)
 {
+    /* Clear stale peaks only when both fans have stopped below the start point. */
+    if (temp < 50 && !first && !second) *p = (struct policy){0};
+
+    /* Extra airflow may cool the EC below the entry point; don't hunt. */
+    if (temp >= WARM_ON_C) p->warm_plateau = true;
+    if (temp <= WARM_OFF_C) p->warm_plateau = false;
     int request = demand(temp);
-    /* Don't take over a hot machine with a cold ramp. Clear stale peaks
-     * only when both fans have actually stopped below the start point. */
-    if (!p->target || (temp < 50 && !first && !second))
-        *p = (struct policy){.target = request};
+    if (p->warm_plateau && request < WARM_RPM) request = WARM_RPM;
+
+    /* Don't take over a hot machine with a cold ramp. */
+    if (!p->target) p->target = request;
     if (request >= p->target) {
         int rise = temp >= 85 ? HOT_RPM : temp >= 80 ? 300 : temp >= 75 ? 120 : 30;
         p->target = clamp(request, IDLE_RPM, p->target + rise);
