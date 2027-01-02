@@ -277,8 +277,29 @@ static void test_crash(int fault)
     fclose(file);
 }
 
+static void test_telemetry(void)
+{
+    struct history h = {0};
+    char dir[] = "/tmp/evo-test-XXXXXX";
+    assert(mkdtemp(dir));
+    char path[128];
+    snprintf(path, sizeof path, "%s/status", dir);
+    assert(!publish("/dev/null/status", &h, 73, 1000, 1100, 2100));
+    for (int i = 1; i <= 61; ++i)
+        assert(publish(path, &h, 73, 1000+i, 1100+i, 2100));
+    struct stat st;
+    assert(!stat(path, &st) && (st.st_mode & 0777) == 0644);
+    FILE *f = fopen(path, "r");
+    char buf[4096];
+    assert(f && fgets(buf, sizeof buf, f));
+    assert(strstr(buf, "\"ecTemperature\":73,\"targetRpm\":2100,\"history\":[[1002,1102],"));
+    assert(strstr(buf, ",[1061,1161]]}"));
+    assert(!fclose(f) && !unlink(path) && !rmdir(dir));
+}
+
 int main(void)
 {
+    test_telemetry();
     test_curve();
     test_midrange();
     test_warm_plateau();

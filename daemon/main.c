@@ -8,6 +8,8 @@
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
 #include <string.h>
 #include <sys/file.h>
 #include <time.h>
@@ -218,6 +220,42 @@ static int replay(void)
     return ferror(stdin) || !n;
 }
 
+/* Public measurements only. The EC ownership directory remains private. */
+#define TELEMETRY "/run/evo-x3-fand-telemetry.json"
+enum { SAMPLES = 60 };
+struct history {
+    int rpm[SAMPLES][2];
+    int count;
+};
+
+static bool publish(const char *path, struct history *h, int temp, int a, int b, int target)
+{
+    if (h->count == SAMPLES) {
+        --h->count;
+        memmove(h->rpm, h->rpm + 1, h->count * sizeof h->rpm[0]);
+    }
+    h->rpm[h->count][0] = a;
+    h->rpm[h->count++][1] = b;
+
+    char tmp[256];
+    int len = snprintf(tmp, sizeof tmp, "%s.XXXXXX", path);
+    if (len < 0 || (size_t)len >= sizeof tmp) return false;
+    int fd = mkstemp(tmp);
+    if (fd < 0) return false;
+    FILE *out = fdopen(fd, "w");
+    if (out) {
+        fprintf(out, "{\"timestamp\":%lld,\"ecTemperature\":%d,\"targetRpm\":%d,\"history\":[",
+                (long long)time(NULL), temp, target);
+        for (int i = 0; i < h->count; ++i)
+            fprintf(out, "%s[%d,%d]", i ? "," : "", h->rpm[i][0], h->rpm[i][1]);
+        fputs("]}\n", out);
+        bool ok = !ferror(out) && !fflush(out) && !fchmod(fd, 0644);
+        if (!fclose(out) && ok && !rename(tmp, path)) return true;
+    } else close(fd);
+    unlink(tmp);
+    return false;
+}
+
 static int run(int fd, bool control)
 {
     struct controller c;
@@ -233,6 +271,7 @@ static int run(int fd, bool control)
         perror("start recovery process");
         return 1;
     }
+    struct history history = {0};
     while (!stopping) {
         unsigned char b[11];
         if (pread(fd, b, sizeof b, 0x70) != sizeof b) {
@@ -255,7 +294,9 @@ static int run(int fd, bool control)
             status = 1;
             break;
         }
-        if (!control) report(n++, t, first, second, duty1, duty2, p.target);
+        /* Best effort only: never gate cooling or recovery on the dashboard. */
+        if (control) (void)publish(TELEMETRY, &history, t, first, second, p.target);
+        else report(n++, t, first, second, duty1, duty2, p.target);
         struct timespec delay = {1,0};
         nanosleep(&delay, NULL);
     }
@@ -314,6 +355,7 @@ int main(int argc, char **argv)
         return 1;
     }
     int result = run(fd, control);
+    if (control) unlink(TELEMETRY);
     close(fd);
     close(lock);
     return result;
